@@ -1,0 +1,3 @@
+anima-base-v1.0.safetensors
+qwen_3_06b_base.safetensors
+qwen_image_vae.safetensors

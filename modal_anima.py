@@ -1,0 +1,146 @@
+import modal
+import os
+import time
+import uuid
+from fastapi import FastAPI, Response, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
+
+# Import flat logic
+import engine
+import models
+import config
+from logger import log
+
+# Configuration and Image Build
+image = engine.build_image()
+
+app = modal.App("anima-inference")
+
+# Storage
+model_volume = modal.Volume.from_name("anima-model-volume", create_if_missing=True)
+model_nfs = modal.NetworkFileSystem.from_name("anima-model-vol", create_if_missing=True)
+jobs = modal.Dict.from_name("anima-jobs", create_if_missing=True)
+
+@app.function(image=image, network_file_systems={"/mnt/nfs": model_nfs}, volumes={"/mnt/vol": model_volume}, timeout=1800)
+def migrate_model_file(filename: str):
+    import shutil
+    import time
+    src, dst, lock = f"/mnt/nfs/{filename}", f"/mnt/vol/{filename}", f"/mnt/nfs/{filename}.lock"
+    if os.path.exists(lock):
+        try:
+            with open(lock, "r") as f:
+                if time.time() - float(f.read().strip()) < config.LOCK_TIMEOUT: return
+        except Exception: pass
+    try:
+        with open(lock, "w") as f: f.write(str(time.time()))
+        if os.path.exists(src) and not os.path.exists(dst):
+            shutil.copy2(src, dst)
+            model_volume.commit()
+    finally:
+        if os.path.exists(lock): os.remove(lock)
+
+@app.cls(
+    gpu="RTX-PRO-6000",
+    image=image,
+    network_file_systems={"/mnt/nfs": model_nfs},
+    volumes={"/mnt/vol": model_volume},
+    scaledown_window=300,
+    startup_timeout=1200,
+    enable_memory_snapshot=True
+)
+class AnimaInference:
+    @modal.enter()
+    def setup(self):
+        import torch
+        # Ampere Optimizations: Enable TF32 and SDPA
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
+        
+        # AnimaEngine Initialization (STABLE OPTIMIZED)
+        log.info("[RTX6000] Initializing AnimaEngine (STABLE OPTIMIZED)...")
+        self.engine = engine.AnimaEngine(model_volume, semaphore_limit=2, h100_optimizations=True)
+        self.engine.load_pipeline()
+        
+        engine.log_resource_usage("Container-Startup")
+
+    @modal.method()
+    def process_job(self, job_id: str, input_data: models.JobInput, **kwargs):
+        import time
+        jobs[job_id] = {"status": "generating", "updated_at": time.time(), "job_id": job_id}
+        try:
+            image_bytes = self.engine.generate(
+                prompt=input_data.prompt,
+                negative_prompt=input_data.negative_prompt, 
+                steps=input_data.steps, 
+                cfg=input_data.cfg, 
+                scheduler=input_data.scheduler, 
+                width=input_data.width or 1024, 
+                height=input_data.height or 1024,
+                pag_scale=input_data.pag_scale,
+                sag_scale=input_data.sag_scale,
+                migrate_callback=migrate_model_file.spawn,
+                model=input_data.model
+            )
+            
+            output_path = f"{job_id}.png"
+            with open(f"/mnt/vol/{output_path}", "wb") as f: f.write(image_bytes)
+            model_volume.commit()
+            
+            jobs[job_id] = {"status": "completed", "updated_at": time.time(), "job_id": job_id}
+            return image_bytes
+        except Exception as e:
+            log.error(f"[Worker] Job {job_id} failed: {e}")
+            import traceback
+            traceback.print_exc()
+            jobs[job_id] = {"status": "failed", "error": str(e), "updated_at": time.time(), "job_id": job_id}
+
+    @modal.asgi_app()
+    def web(self):
+        web_app = FastAPI(title="Anima RTX6000 Service", description="Unified Async API for Anima [RTX6000]")
+        web_app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+        @web_app.get("/ping")
+        async def ping(): return "pong"
+
+        @web_app.get("/", response_class=HTMLResponse)
+        async def status_page():
+            return f"<html><body><h1>Anima RTX6000 Service</h1><p>Status: Online</p></body></html>"
+
+        @web_app.post("/generate", status_code=202)
+        async def generate_async(item: models.JobInput):
+            job_id = str(uuid.uuid4())
+            jobs[job_id] = {"status": "queued", "updated_at": time.time(), "job_id": job_id}
+            self.process_job.spawn(job_id, item)
+            return models.JobSubmitResponse(job_id=job_id, status="queued")
+
+        @web_app.get("/result/{job_id}")
+        @web_app.get("/jobs/{job_id}")
+        async def get_job_result(job_id: str):
+            job_data = jobs.get(job_id)
+            if not job_data: raise HTTPException(status_code=404)
+            if job_data["status"] == "completed":
+                try:
+                    try:
+                        model_volume.reload()
+                    except RuntimeError: pass
+                    with open(f"/mnt/vol/{job_id}.png", "rb") as f:
+                        return Response(content=f.read(), media_type="image/png")
+                except FileNotFoundError: return JSONResponse(content=job_data)
+            return JSONResponse(content=job_data)
+            
+        return web_app
+
+@app.local_entrypoint()
+def sync():
+    """Sync local models to Volume."""
+    import subprocess
+    remote_files = set([e.path for e in model_volume.listdir("/")])
+    required_files = set(config.MODEL_FILES.values()) | {config.TEXT_ENCODER_FILE, config.VAE_FILE}
+    missing = required_files - remote_files
+    for filename in missing:
+        if os.path.exists(filename):
+            print(f"Uploading missing file to volume: {filename}...")
+            subprocess.run(["modal", "volume", "put", "anima-model-volume", filename], check=True)
